@@ -1,0 +1,570 @@
+/*
+--------------------------------------------------------------------------------
+  Text dice for rust
+--------------------------------------------------------------------------------
+ */
+//------------------------------------------------------------------------------
+use once_cell::sync::Lazy;
+use std::sync::Mutex;
+use crossterm::event::{read, Event, KeyCode, KeyEventKind};
+use std::io::{self, Write};
+use rand::Rng;
+
+const STR_HELLO: &str = "Text Dice Throw  ver 1.0.0-001.";
+
+//------------------------------------------------------------------------------
+#[derive(PartialEq, Eq, Debug)]
+enum State {
+    BUSY,
+    FIN,
+    PASS,
+    OVER,
+    CONTINUE,
+    CLEAR,
+    HALT,
+}
+
+#[derive(PartialEq, Eq, Debug)]
+enum Pstat {
+    INI,
+    WAI,
+    THROW,
+    JUDGE,
+    SELECT,
+    CLEAR,
+    CRUSH,
+    OVER,
+    HALT,
+}
+
+//--------------------------------------
+struct ObjDice {
+  roll: (u8, u8),
+  sum: u8,
+}
+impl ObjDice {
+  fn clear(&mut self) {
+    self.roll.0 = 0;
+    self.roll.1 = 0;
+    self.calc_sum();
+  }
+
+  fn calc_sum(&mut self) {
+    self.sum = self.roll.0 + self.roll.1;
+  }
+}
+
+
+//------------------------------------------------------------------------------
+//--------------------------------------
+static PHASE: Lazy<Mutex<Pstat>> = Lazy::new(|| Mutex::new(Pstat::INI));
+
+static DICE: Lazy<Mutex<ObjDice>> = Lazy::new(|| {
+    Mutex::new(ObjDice { roll: (0, 0), sum: 0 })
+});
+
+const MAX_TILE: usize = 9;
+static TILE: Lazy<Mutex<[u8; MAX_TILE]>> = Lazy::new(|| Mutex::new([0; MAX_TILE]));
+static ENB_TILE: Lazy<Mutex<[u8; MAX_TILE]>> = Lazy::new(|| Mutex::new([0; MAX_TILE]));
+
+const MAX_SEL_OK: usize = 6;
+static SEL_OK1: Lazy<Mutex<[u8; MAX_SEL_OK]>> = Lazy::new(|| Mutex::new([0; MAX_SEL_OK]));
+static SEL_OK2: Lazy<Mutex<[u8; MAX_SEL_OK]>> = Lazy::new(|| Mutex::new([0; MAX_SEL_OK]));
+static CNT_SEL_OK: Lazy<Mutex<u32>> = Lazy::new(|| Mutex::new(0));
+
+const INI_LUCKY:u32 = 2;
+const MAX_LUCKY:u32 = 5;
+static LUCKY: Lazy<Mutex<u32>> = Lazy::new(|| Mutex::new(INI_LUCKY));
+
+static BEST_SCORE: Lazy<Mutex<u32>> = Lazy::new(|| Mutex::new(100));
+static SCORE: Lazy<Mutex<u32>> = Lazy::new(|| Mutex::new(0));
+
+//--------------------------------------
+fn shell_task()  {
+    let mut phase = PHASE.lock().unwrap();
+
+    match *phase {
+      Pstat::INI => {
+        player_setup();
+        *phase = Pstat::WAI;
+      }
+        
+      Pstat::WAI => {
+        let s: State;
+        s = dice_wait();
+        if s == State::FIN {
+          *phase = Pstat::THROW;
+          return
+        }
+        if s == State::HALT {
+          *phase = Pstat::HALT;
+          return
+        }
+
+      }
+        
+      Pstat::THROW => {
+        dice_throw();
+        *phase = Pstat::JUDGE;
+      }
+        
+      Pstat::JUDGE => {
+        let s: State;
+        s = dice_judge();
+        if s == State::PASS {
+          *phase = Pstat::SELECT;
+          return
+        }
+        if s == State::OVER {
+          *phase = Pstat::CRUSH;
+          return
+        }
+      }
+        
+      Pstat::SELECT => {
+        let s: State;
+        s = tile_select();
+        if s == State::CONTINUE {
+          *phase = Pstat::WAI;
+          return
+        }
+        if s == State::CLEAR {
+          *phase = Pstat::CLEAR;
+          return
+        }
+        if s == State::HALT {
+          *phase = Pstat::HALT;
+          return
+        }
+      }
+        
+      Pstat::CLEAR => {
+        stage_clear();
+        *phase = Pstat::WAI;
+        return
+      }
+        
+      Pstat::CRUSH => {
+        let s: State;
+        s = stage_crush();
+        if s == State::CONTINUE {
+          *phase = Pstat::WAI;
+          return
+        }
+        if s == State::OVER {
+          *phase = Pstat::OVER;
+          return
+        }
+      }
+        
+      Pstat::OVER => {
+        let s: State;
+        s = game_over();
+        if s == State::FIN {
+          *phase = Pstat::INI;
+          return
+        }
+        if s == State::HALT {
+          *phase = Pstat::HALT;
+          return
+        }
+      }
+
+      _ => {}
+    }
+}
+
+
+//--------------------------------------
+fn player_setup() {
+    println!("\n------------------------------\nstart !\n");
+
+    let mut dice = DICE.lock().unwrap();
+    dice.clear();
+
+    tile_clear();
+
+    let mut lucky = LUCKY.lock().unwrap();
+    *lucky = INI_LUCKY;
+
+    let mut score = SCORE.lock().unwrap();
+    *score = 0;
+
+}
+
+
+//--------------------------------------
+fn dice_wait() -> State {
+    score_print();
+    tile_print();
+
+    println!("  Roll the dices!  (Enter key)  ");
+
+    loop {
+        let k = key_wai();
+        match k {
+            KeyCode::Esc => return State::HALT,
+            KeyCode::Enter => break,
+            _ => { }
+        }
+    }
+
+    State::FIN
+}
+
+
+//--------------------------------------
+fn dice_throw() {
+    let mut dice = DICE.lock().unwrap();
+    dice.clear();
+    dice.roll.0 = rand::thread_rng().gen_range(1..=6);
+    dice.roll.1 = rand::thread_rng().gen_range(1..=6);
+    dice.calc_sum();
+
+    println!("\n    [{}]    [{}]", dice.roll.0, dice.roll.1);
+}
+
+
+//--------------------------------------
+fn dice_judge() -> State  {
+    let dice = DICE.lock().unwrap();
+    let tile = TILE.lock().unwrap();
+    let mut enb_tile = ENB_TILE.lock().unwrap();
+    let mut score = SCORE.lock().unwrap();
+    let mut cnt_sel_ok = CNT_SEL_OK.lock().unwrap();
+    let mut sel_ok1 = SEL_OK1.lock().unwrap();
+    let mut sel_ok2 = SEL_OK2.lock().unwrap();
+    let mut lucky = LUCKY.lock().unwrap();
+
+    *score += 1;
+
+    // 選択項目クリア
+    *cnt_sel_ok = 0;
+    for i in 0.. MAX_SEL_OK {
+        sel_ok1[i] = 0;
+        sel_ok2[i] = 0;
+    }
+
+    // ほけんチェック
+    if dice.roll.0 == dice.roll.1 {
+        sel_ok1[*cnt_sel_ok as usize] = dice.roll.0;
+        *cnt_sel_ok += 1;
+        
+        *score += 5;
+
+        if *lucky < MAX_LUCKY {
+            println!("            Lucky!");
+            *lucky += 1;
+        }
+
+        // 1のゾロ目はさらにサービス
+        if dice.roll.0 == 1 {
+            if *lucky < MAX_LUCKY {
+                println!("           'The One' : add more !");
+                *lucky += 1;
+                *score += 5;
+            }
+        }
+    }
+
+    // 選択項目の登録
+    if dice.sum < 10 {
+        sel_ok1[*cnt_sel_ok as usize] = dice.sum;
+        *cnt_sel_ok += 1;
+    }
+
+    let mut i=1;
+    let mut m = dice.sum - i;
+    while i < m {
+        if i < m && m < 10 {
+            sel_ok1[*cnt_sel_ok as usize] = i;
+            sel_ok2[*cnt_sel_ok as usize] = m;
+            *cnt_sel_ok += 1;
+        }
+        i += 1;
+        m = dice.sum - i;
+    }
+
+    /////////////////////
+    /////////////////////
+    // debug
+    /*
+    print!("sel_ok1 = ");
+    for i in 0.. MAX_SEL_OK {  print!(" {}", sel_ok1[i]);  }
+    println!(" ");
+    print!("sel_ok2 = ");
+    for i in 0.. MAX_SEL_OK {  print!(" {}", sel_ok2[i]);  }
+    println!(" ");
+    println!("cnt_sel_ok = {}", *cnt_sel_ok);
+     */
+    /////////////////////
+    /////////////////////
+
+
+    // チェック済みタイルとの照合
+    //  チェック済みならsel_okをキャンセル
+    for i in 0.. MAX_SEL_OK {
+        let p = sel_ok1[i];
+        if p > 0 && p <= MAX_TILE as u8 {
+            let c = tile[(p - 1) as usize];
+            if c > 0 {
+                sel_ok1[i] = 0;
+                sel_ok2[i] = 0;
+            }
+        }
+
+        let p = sel_ok2[i];
+        if p > 0 && p <= MAX_TILE as u8 {
+            let c = tile[(p - 1) as usize];
+            if c > 0 {
+                sel_ok1[i] = 0;
+                sel_ok2[i] = 0;
+            }
+        }
+    }
+
+    // 選択可能タイルを登録 -> enb_tile[]=true
+    for t in enb_tile.iter_mut() {
+        *t = 0;
+    }    
+    let mut cnt = 0;
+    for i in 0.. MAX_SEL_OK {
+        let p1 = sel_ok1[i];
+        let p2 = sel_ok2[i];
+        if p1 == 0 { continue;  }
+        cnt += 1;
+        enb_tile[(p1 - 1) as usize] = 1;
+        if p2 == 0 { continue;  }
+        enb_tile[(p2 - 1) as usize] = 1;
+    }
+
+    // 可不可判定
+    if cnt == 0 {
+        State::OVER
+    } else {
+        State::PASS
+    }
+}
+
+
+//--------------------------------------
+fn tile_select() -> State {
+    let sel_ok1 = SEL_OK1.lock().unwrap();
+    let sel_ok2 = SEL_OK2.lock().unwrap();
+    let mut tile = TILE.lock().unwrap();
+    let enb_tile = ENB_TILE.lock().unwrap();
+    let mut score = SCORE.lock().unwrap();
+
+    // プロンプト
+    print!("\n  Choose any tiles.");
+    for i in 0.. MAX_SEL_OK {
+        let p1 = sel_ok1[i];
+        let p2 = sel_ok2[i];
+        if p1 == 0 { continue;  }
+        print!("  ({}", p1);
+        if p2 > 0 {  print!(",{}", p2);  }
+        print!(")")
+    }
+    print!{"  ? "};
+
+    // 入力待ち
+    let mut select_num: u8 = 0;
+    loop {
+        let k = key_wai();
+        match k {
+            KeyCode::Esc => return State::HALT,
+
+            KeyCode::Char(c) => {
+                if let Some(digit) = c.to_digit(10) {
+                    select_num = digit as u8;
+                }
+            }
+
+            _ => { }
+        }
+        // if select_num < 1 || select_num > 9 {  return State::BUSY;   }
+        if select_num >= 1 && select_num <= 9 {  break;   }
+    }
+    println!("{}\n", select_num);
+
+    // 選択チェック
+    let p: usize = (select_num - 1) as usize;
+    if tile[p] != 0 {  println!("again.");  return State::BUSY;  }  // クリア済み
+    if enb_tile[p] == 0 { println!("again!");   return State::BUSY;  }   // 選択不可
+
+    // ペアを探す
+    let final_select1 = select_num;    let mut final_select2: u8 = 0; 
+    for i in 0.. MAX_SEL_OK {
+        let p1 = sel_ok1[i];
+        let p2 = sel_ok2[i];
+        if final_select1 == p1 {
+            if p2 > 0 { final_select2 = p2; break; }
+        }
+        if final_select1 == p2 {
+            if p1 > 0 { final_select2 = p1; break; }
+        }
+    }
+
+    // タイルを閉じる
+    let p: usize = (final_select1 - 1) as usize;
+    tile[p] = 1;
+    print!("  close {}", final_select1);
+    *score += 10;    // スコア加算
+    if final_select2 > 0 {
+        let p: usize = (final_select2 - 1) as usize;
+        tile[p] = 1;
+        print!(" and {}", final_select2);
+        *score += 10;    // スコア加算
+    }
+    println!(" \n");
+
+    // クリアチェック
+    let mut c = 0;
+    for t in tile.iter_mut() {
+        if *t != 0 {  c += 1; }
+    }
+    if c >= MAX_TILE {
+        return State::CLEAR;
+    }
+
+    State::CONTINUE
+}
+
+
+//--------------------------------------
+fn stage_clear() {
+    let mut score = SCORE.lock().unwrap();
+
+    println!("  Parfect !  Clear all tiles.\n\n");
+    *score += 100;    // スコア加算
+
+    tile_clear();
+}
+
+
+//--------------------------------------
+fn stage_crush() -> State {
+    let mut lucky = LUCKY.lock().unwrap();
+
+    println!("\n  oh no...");
+
+    if *lucky == 0 {  return State::OVER;  }
+
+    // ほけん使う
+    println!("                 use lucky.\n");
+    *lucky -= 1;
+
+    println!(" ");
+    State::CONTINUE
+}
+
+
+//--------------------------------------
+fn game_over() -> State {
+    let score = *SCORE.lock().unwrap();
+    let mut best = BEST_SCORE.lock().unwrap();
+
+    println!("  -- Game Over --\n");
+
+    if score > *best {
+        println!("  New Record !!");
+        *best = score;
+    }
+
+    println!("SCORE = {}    BEST = {}", score, *best);
+
+    println!("\n    (any key)  ");
+
+    let k = key_wai();
+    if k == KeyCode::Esc {
+        return State::HALT;
+    }
+
+    State::FIN
+}
+
+
+
+//------------------------------------------------------------------------------
+//--------------------------------------
+fn tile_clear() {
+    let mut tiles = TILE.lock().unwrap();
+    for t in tiles.iter_mut() {
+        *t = 0;
+    }    
+}
+
+//--------------------------------------
+fn tile_print() {
+    let mut tiles = TILE.lock().unwrap();
+    let mut c = 1;
+    for t in tiles.iter_mut() {
+        print!("  ");
+        if *t == 0 {
+          print!("{}", c);
+        } else {
+          print!("-");
+        }
+        c = c + 1;
+    }    
+
+    print!("        ");
+    let  lucky = LUCKY.lock().unwrap();
+    for _ in 0..(*lucky as usize) {
+        print!("*");
+    }
+
+    println!(" \n");
+}
+
+
+
+//------------------------------------------------------------------------------
+//--------------------------------------
+fn score_print() {
+    let  score = SCORE.lock().unwrap();
+    let  best = BEST_SCORE.lock().unwrap();
+    println!("SCORE = {}    BEST = {}", score, best);
+}
+
+
+//------------------------------------------------------------------------------
+//--------------------------------------
+fn key_wai() -> KeyCode {
+    // let mut ret: KeyCode = KeyCode::Null;
+
+    io::stdout().flush().unwrap();
+    loop {
+        let _r = rand::thread_rng().gen_range(0..100);
+        if let Event::Key(event) = read().unwrap() {
+            // リピートは無視
+            if event.kind == KeyEventKind::Press {
+                match event.code {
+                    KeyCode::Char(c) => return KeyCode::Char(c),
+                    KeyCode::Enter => return KeyCode::Enter,
+                    KeyCode::Esc => return KeyCode::Esc,
+                    _ => {}
+                }
+            }
+        }
+
+    }    
+
+    // ret
+}
+
+
+
+//------------------------------------------------------------------------------
+//--------------------------------------
+fn main() {
+    println!("\n\n{}", STR_HELLO);
+
+    while *PHASE.lock().unwrap() != Pstat::HALT {
+        shell_task()
+    }
+
+    println!("\n\nok.\n");
+}
+
+//------------------------------------------------------------------------------

@@ -1,0 +1,12 @@
+# Rust / Cargo
+target/
+**/*.rs.bk
+
+# Windows 系
+*.exe
+*.dll
+*.pdb
+
+# IDE 系
+*.idea/
+*.vscode/
